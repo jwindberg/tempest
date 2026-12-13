@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Tempest
+Comment=Tempest (1981 Atari Arcade) recreated in Rust
+Exec=tempest
+Icon=tempest
+Categories=Game;ArcadeGame;
+Terminal=false
