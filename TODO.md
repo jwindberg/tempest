@@ -39,21 +39,21 @@ Since original Tempest stored cabinet settings on physical PCB DIP switches and 
 
 ---
 
-## Phase 3 — FightBox R5 USB Arcade Spinner & Custom Input Support (Ready for Hardware Verification)
-Tailored specifically for the **FightBox R5** (Arduino Pro Micro HID + Omron E6B2-CWZ6C high-resolution optical encoder + Sanwa OBSF-24/30 top & side buttons), as well as any other USB spinner or mouse:
+## Phase 3 — FightBox R5 USB Arcade Spinner & Custom Input Support (Completed)
+Tailored specifically for the **FightBox R5** (Arduino Pro Micro HID `2341:8037`: USB mouse X-axis for the Omron E6B2-CWZ6C optical encoder + 10-button USB joystick for the Sanwa push buttons `b0, b1, b2, b3, b8, b9`), as well as any other USB spinner or mouse:
 
+- [x] **Zero-Dependency Cross-Platform USB Joystick Driver (`src/gamepad.rs`)**:
+  - [x] Linux `/dev/input/js0..js7` non-blocking hot-plug poller with `JSIOCGNAME` device detection.
+  - [x] Windows `winmm.dll` `joyGetPosEx` and macOS `IOKit` `IOHIDManager` USB joystick/gamepad button backends.
+  - [x] Out-of-the-box FightBox R5 button defaults (`b0`/`b2` Fire, `b1`/`b3` Superzapper/Back, `b8` Start 1P/Pause, `b9` Options) + auto-enabling Spinner Mode when starting from the FightBox R5.
 - [x] **Dedicated Spinner Calibration & Test Screen (accessible from Options menu):**
-  - [x] **Live Raw Telemetry Readout & 16-Lane Test Circle**: displays live `DX`/`DY` HID delta counts, accumulated pulse totals, and a live 16-lane Tempest circle with yellow claw so you can feel the rotation immediately.
+  - [x] **Live Raw Telemetry Readout & 16-Lane Test Circle**: displays live `DX`/`DY` HID delta counts, accumulated pulse totals, connected pad name (`ARDUINO LLC ARDUINO MICRO`), live `[B0] [B1] [B2] [B3] [B8] [B9]` button indicators, and a live 16-lane Tempest circle with yellow claw.
   - [x] **One-Turn Auto-Calibration Wizard**: "Spin knob 1 full turn clockwise, then press Fire" → measures exact counts-per-revolution (supporting Omron E6B2-CWZ6C's 600–2400 counts/rev down to `0.0005` lanes/count!), auto-detects active axis when in `AUTO`, auto-detects CW direction invert, and maps 1 turn = 16 lanes.
   - [x] **Spinner Axis Selector**: `X-AXIS` (default), `Y-AXIS`, or `AUTO`.
   - [x] **Direction Invert Toggle**: flip CW/CCW direction with one press (persisted in `settings.txt`).
-  - [x] **Spinner Mode**: `ALWAYS ON` (auto-grabs cursor during gameplay without needing to press `R` each launch), `TOGGLE (R)`, or `OFF`.
+  - [x] **Spinner Mode**: `SPINNER (R5)` (always on, auto-grabs cursor during gameplay), `HYBRID (R)`, or `KEYBOARD ONLY`.
 - [x] **Interactive Control & Button Remapper (`BUTTON REMAPPING` in Options):**
-  - [x] Bind **Fire**, **Superzapper**, **Start 1P**, **Start 2P**, and **Pause** by pressing the physical button on the FightBox R5 (supports keyboard keys & mouse buttons, persisted in `settings.txt`, plus `CLEAR CUSTOM BINDS`).
-- [ ] **Live Verification Pass (once FightBox R5 hardware arrives):**
-  - [ ] Plug in the FightBox R5 on Linux/macOS/Windows, run `SPINNER CALIBRATION`, and verify exact HID report type (mouse + keyboard vs. mouse + HID gamepad/joystick buttons).
-  - [ ] If the R5's Sanwa buttons report as HID gamepad/joystick buttons rather than keyboard/mouse, add lightweight gamepad button polling for Fire/Superzapper/Start.
-  - [ ] Optional feel tuning if needed (deadzone/jitter filter) and mirror the finalized FightBox R5 spinner calibration module over to `tempest2k`.
+  - [x] Bind **Fire**, **Superzapper**, **Start 1P**, **Start 2P**, and **Pause** by pressing any FightBox R5 Sanwa button (`PAD B0..B9`), keyboard key, or mouse button (persisted in `settings.txt`, plus `CLEAR CUSTOM BINDS`).
 
 ---
 

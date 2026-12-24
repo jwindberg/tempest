@@ -103,9 +103,9 @@ pub enum SpinnerMode {
 impl SpinnerMode {
     pub fn label(self) -> &'static str {
         match self {
-            SpinnerMode::Off => "OFF",
-            SpinnerMode::Toggle => "TOGGLE (R)",
-            SpinnerMode::AlwaysOn => "ALWAYS ON",
+            SpinnerMode::Off => "KEYBOARD ONLY",
+            SpinnerMode::Toggle => "HYBRID (R)",
+            SpinnerMode::AlwaysOn => "SPINNER (R5)",
         }
     }
 
@@ -176,11 +176,12 @@ impl SpinnerAxis {
     }
 }
 
-/// A remappable input binding (keyboard key or mouse button, covering FightBox R5 HID buttons).
+/// A remappable input binding (keyboard key, mouse button, or USB arcade joystick button).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindableInput {
     Key(KeyCode),
     Mouse(MouseButton),
+    Gamepad(u8), // 0-based USB joystick button index (e.g., FightBox R5 b0, b1, b2, b3, b8, b9)
 }
 
 impl BindableInput {
@@ -195,6 +196,7 @@ impl BindableInput {
                 MouseButton::Forward => "MOUSE FWD".to_string(),
                 MouseButton::Other(n) => format!("MOUSE {n}"),
             },
+            BindableInput::Gamepad(b) => format!("PAD B{b}"),
         }
     }
 
@@ -209,6 +211,7 @@ impl BindableInput {
                 MouseButton::Forward => "MOUSE:FORWARD".to_string(),
                 MouseButton::Other(n) => format!("MOUSE:{n}"),
             },
+            BindableInput::Gamepad(b) => format!("PAD:{b}"),
         }
     }
 
@@ -226,6 +229,11 @@ impl BindableInput {
                 other => MouseButton::Other(other.parse::<u16>().ok()?),
             };
             Some(BindableInput::Mouse(b))
+        } else if let Some(rest) = s.strip_prefix("PAD:") {
+            rest.parse::<u8>()
+                .ok()
+                .filter(|&b| b < 32)
+                .map(BindableInput::Gamepad)
         } else {
             None
         }
@@ -280,7 +288,7 @@ impl Default for UserSettings {
             audio_volume: 80,
             muted: false,
             fullscreen: false,
-            spinner_mode: SpinnerMode::Toggle,
+            spinner_mode: SpinnerMode::Off,
             spinner_axis: SpinnerAxis::X,
             spinner_sensitivity: 0.025,
             spinner_invert: false,
@@ -326,10 +334,13 @@ impl UserSettings {
         let Some(path) = Self::save_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, self.to_file_string());
+        let payload = self.to_file_string();
+        std::thread::spawn(move || {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(path, payload);
+        });
     }
 
     pub fn to_file_string(&self) -> String {

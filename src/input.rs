@@ -11,6 +11,7 @@ use winit::event::{ElementState, MouseButton};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::game::FrameInput;
+use crate::gamepad::GamepadButtonEvent;
 use crate::settings::{BindableInput, SpinnerAxis, UserSettings};
 
 pub struct InputState {
@@ -19,6 +20,7 @@ pub struct InputState {
     fire_key: bool,
     fire_mouse: bool,
     fire_custom: bool,
+    fire_pad: bool,
     fire_pressed: bool,
     superzapper_pressed: bool,
     start_1p_pressed: bool,
@@ -37,6 +39,7 @@ pub struct InputState {
     sens_dec_pressed: bool,
     sens_inc_pressed: bool,
     alt_held: bool,
+    pad_used_this_frame: bool,
 
     /// Raw relative HID motion accumulated since the previous 60 Hz frame.
     raw_dx_accum: f32,
@@ -55,6 +58,7 @@ impl InputState {
             fire_key: false,
             fire_mouse: false,
             fire_custom: false,
+            fire_pad: false,
             fire_pressed: false,
             superzapper_pressed: false,
             start_1p_pressed: false,
@@ -73,6 +77,7 @@ impl InputState {
             sens_dec_pressed: false,
             sens_inc_pressed: false,
             alt_held: false,
+            pad_used_this_frame: false,
             raw_dx_accum: 0.0,
             raw_dy_accum: 0.0,
             capture_mode: false,
@@ -275,6 +280,135 @@ impl InputState {
         }
     }
 
+    /// Process USB joystick / FightBox R5 Sanwa button events (`b0, b1, b2, b3, b8, b9`).
+    pub fn handle_gamepad_events(
+        &mut self,
+        events: &[GamepadButtonEvent],
+        held_mask: u32,
+        settings: &UserSettings,
+        in_menu: bool,
+    ) {
+        for &ev in events {
+            if ev.pressed {
+                self.pad_used_this_frame = true;
+            }
+            if self.capture_mode {
+                if ev.pressed {
+                    self.captured_input = Some(BindableInput::Gamepad(ev.button));
+                }
+                continue;
+            }
+
+            let bind = BindableInput::Gamepad(ev.button);
+            let mut handled_by_custom = false;
+
+            if settings.bind_fire == Some(bind) {
+                self.fire_custom = ev.pressed;
+                if ev.pressed {
+                    self.fire_pressed = true;
+                }
+                handled_by_custom = true;
+            }
+            if settings.bind_superzapper == Some(bind) {
+                if ev.pressed {
+                    self.superzapper_pressed = true;
+                }
+                handled_by_custom = true;
+            }
+            if settings.bind_start_1p == Some(bind) {
+                if ev.pressed {
+                    self.start_1p_pressed = true;
+                }
+                handled_by_custom = true;
+            }
+            if settings.bind_start_2p == Some(bind) {
+                if ev.pressed {
+                    self.start_2p_pressed = true;
+                }
+                handled_by_custom = true;
+            }
+            if settings.bind_pause == Some(bind) {
+                if ev.pressed {
+                    self.pause_pressed = true;
+                }
+                handled_by_custom = true;
+            }
+
+            if handled_by_custom {
+                continue;
+            }
+
+            // Default FightBox R5 Sanwa button layout (`b0, b1, b2, b3, b8, b9`):
+            // - b0 / b2: Fire (also Confirm / Start 1P)
+            // - b1 / b3: Superzapper (also Back / Cancel in menus)
+            // - b8:      Start 1P (or Pause during gameplay)
+            // - b9:      Options menu (or Back from menus)
+            match ev.button {
+                0 | 2 => {
+                    if ev.pressed {
+                        self.fire_pressed = true;
+                    }
+                }
+                1 | 3 => {
+                    if ev.pressed {
+                        if in_menu {
+                            self.back_pressed = true;
+                        } else {
+                            self.superzapper_pressed = true;
+                        }
+                    }
+                }
+                8 => {
+                    if ev.pressed {
+                        self.start_1p_pressed = true;
+                        if !in_menu {
+                            self.pause_pressed = true;
+                        }
+                    }
+                }
+                9 => {
+                    if ev.pressed {
+                        if in_menu {
+                            self.back_pressed = true;
+                        } else {
+                            self.options_pressed = true;
+                        }
+                    }
+                }
+                4 => {
+                    if ev.pressed {
+                        self.start_1p_pressed = true;
+                    }
+                }
+                5 => {
+                    if ev.pressed {
+                        self.start_2p_pressed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Continuous held-fire state for default FightBox R5 Fire buttons (b0, b2)
+        // unless those buttons were explicitly bound to another action
+        let b0_is_default_fire = settings.bind_superzapper != Some(BindableInput::Gamepad(0))
+            && settings.bind_start_1p != Some(BindableInput::Gamepad(0))
+            && settings.bind_start_2p != Some(BindableInput::Gamepad(0))
+            && settings.bind_pause != Some(BindableInput::Gamepad(0));
+        let b2_is_default_fire = settings.bind_superzapper != Some(BindableInput::Gamepad(2))
+            && settings.bind_start_1p != Some(BindableInput::Gamepad(2))
+            && settings.bind_start_2p != Some(BindableInput::Gamepad(2))
+            && settings.bind_pause != Some(BindableInput::Gamepad(2));
+        let default_fire_held =
+            (b0_is_default_fire && (held_mask & (1 << 0)) != 0)
+            || (b2_is_default_fire && (held_mask & (1 << 2)) != 0);
+        let custom_fire_held = match settings.bind_fire {
+            Some(BindableInput::Gamepad(b)) if b < 32 => (held_mask & (1u32 << b)) != 0,
+            _ => false,
+        };
+        self.fire_pad = default_fire_held || custom_fire_held;
+    }
+
     /// Feed raw relative HID mouse/spinner motion `(dx, dy)` from `DeviceEvent::MouseMotion`.
     pub fn handle_rotary_motion(&mut self, dx: f64, dy: f64) {
         self.raw_dx_accum += dx as f32;
@@ -333,7 +467,7 @@ impl InputState {
         FrameInput {
             left: self.left,
             right: self.right,
-            fire: self.fire_key || self.fire_mouse || self.fire_custom,
+            fire: self.fire_key || self.fire_mouse || self.fire_custom || self.fire_pad,
             fire_pressed: std::mem::take(&mut self.fire_pressed),
             superzapper_pressed: std::mem::take(&mut self.superzapper_pressed),
             start_1p_pressed: std::mem::take(&mut self.start_1p_pressed),
@@ -349,6 +483,7 @@ impl InputState {
             raw_dx,
             raw_dy,
             captured_input: self.captured_input.take(),
+            pad_used: std::mem::take(&mut self.pad_used_this_frame),
         }
     }
 }

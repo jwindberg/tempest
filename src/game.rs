@@ -66,6 +66,7 @@ pub struct FrameInput {
     pub raw_dx: f32,
     pub raw_dy: f32,
     pub captured_input: Option<BindableInput>,
+    pub pad_used: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +475,12 @@ pub struct Game {
     pub remap_waiting: bool,
     selftest_page: usize, // 0=INTEST color bars, 1=HATCH, 2=CHEKER, 3=POKEY sound test
     selftest_sfx_idx: usize,
+    menu_rotary_accum: f32,
+
+    // Connected USB Arcade / FightBox R5 controller status
+    pad_connected: bool,
+    pad_name: String,
+    pad_held_mask: u32,
 
     // Options
     default_start_wave: usize,
@@ -481,7 +488,7 @@ pub struct Game {
 }
 
 impl Game {
-    pub fn new(start_wave: usize, rotary_override: bool, settings: UserSettings) -> Self {
+    pub fn new(start_wave: usize, rotary_override: bool, mut settings: UserSettings) -> Self {
         let wave = start_wave.clamp(1, 99);
         let highscores = HighScoreTable::load();
         let mut rng = Rng::new(0x1981_0826);
@@ -489,6 +496,9 @@ impl Game {
         let well = Well::for_wave_pack(wave, settings.expanded_32_wells);
         let palette = palette_for_wave(wave);
         let wave_cfg = WaveConfig::for_wave(wave, settings.difficulty);
+        if rotary_override && settings.spinner_mode == SpinnerMode::Off {
+            settings.spinner_mode = SpinnerMode::Toggle;
+        }
         let rotary_enabled = rotary_override || settings.spinner_mode == SpinnerMode::AlwaysOn;
 
         let mut g = Self {
@@ -552,6 +562,10 @@ impl Game {
             remap_waiting: false,
             selftest_page: 0,
             selftest_sfx_idx: 0,
+            menu_rotary_accum: 0.0,
+            pad_connected: false,
+            pad_name: String::new(),
+            pad_held_mask: 0,
             default_start_wave: wave,
             rng,
         };
@@ -629,6 +643,18 @@ impl Game {
         self.state = GameState::SelfTest;
     }
 
+    pub fn set_gamepad_status(&mut self, connected: bool, name: Option<&str>, held_mask: u32) {
+        self.pad_connected = connected;
+        self.pad_held_mask = held_mask;
+        if let Some(n) = name {
+            if self.pad_name != n {
+                self.pad_name = n.to_ascii_uppercase();
+            }
+        } else {
+            self.pad_name.clear();
+        }
+    }
+
     pub fn cur_player(&self) -> &PlayerData {
         &self.players[self.active_player]
     }
@@ -665,7 +691,11 @@ impl Game {
         if self.settings.spinner_mode == SpinnerMode::Off {
             return false;
         }
-        self.rotary_enabled && !self.paused && !self.is_attract() && !self.is_menu()
+        if self.is_menu() {
+            // Allow spinning the FightBox R5 knob to browse Options / Remap when in Spinner mode
+            return self.rotary_enabled && self.pad_connected;
+        }
+        self.rotary_enabled && !self.paused && !self.is_attract()
     }
 
     fn enter_attract_logo(&mut self) {
@@ -842,7 +872,7 @@ impl Game {
         }
         let n = self.well.num_lanes as f32;
         let prev_lane = self.claw_lane;
-        self.claw_lane_f += delta_lanes;
+        self.claw_lane_f += delta_lanes * self.well.cw_sign();
         if self.well.def.open {
             self.claw_lane_f = self.claw_lane_f.clamp(0.05, n - 0.05);
         } else {
@@ -1180,10 +1210,16 @@ impl Game {
         // Allow starting a 1P or 2P game from any Attract screen
         if self.is_attract() {
             if input.start_2p_pressed {
+                if input.pad_used && self.settings.spinner_mode != SpinnerMode::Off {
+                    self.rotary_enabled = true;
+                }
                 self.start_new_game(2, audio);
                 return;
             }
             if input.start_1p_pressed || input.fire_pressed {
+                if input.pad_used && self.settings.spinner_mode != SpinnerMode::Off {
+                    self.rotary_enabled = true;
+                }
                 self.start_new_game(1, audio);
                 return;
             }
@@ -1452,12 +1488,24 @@ impl Game {
             audio.play(SoundEffect::ClawMove);
             return;
         }
-        if input.up_pressed {
+        let mut up = input.up_pressed;
+        let mut down = input.down_pressed;
+        if input.rotary_delta.abs() > 1e-5 {
+            self.menu_rotary_accum += input.rotary_delta;
+            if self.menu_rotary_accum >= 0.7 {
+                self.menu_rotary_accum -= 0.7;
+                down = true;
+            } else if self.menu_rotary_accum <= -0.7 {
+                self.menu_rotary_accum += 0.7;
+                up = true;
+            }
+        }
+        if up {
             self.options_cursor = (self.options_cursor + row_count - 1) % row_count;
             self.options_confirm_reset_scores = false;
             audio.play(SoundEffect::ClawMove);
         }
-        if input.down_pressed {
+        if down {
             self.options_cursor = (self.options_cursor + 1) % row_count;
             self.options_confirm_reset_scores = false;
             audio.play(SoundEffect::ClawMove);
@@ -1640,8 +1688,10 @@ impl Game {
             self.spinner_total_dy += input.raw_dy;
         }
         if input.rotary_delta.abs() > 1e-5 {
+            let circle = Well::from_id(0);
             let prev = self.spinner_test_lane_f.floor() as i32;
-            self.spinner_test_lane_f = (self.spinner_test_lane_f + input.rotary_delta).rem_euclid(16.0);
+            self.spinner_test_lane_f =
+                (self.spinner_test_lane_f + input.rotary_delta * circle.cw_sign()).rem_euclid(16.0);
             let next = self.spinner_test_lane_f.floor() as i32;
             if next != prev && !self.spinner_calibrating {
                 audio.play(SoundEffect::ClawMove);
@@ -1913,11 +1963,12 @@ impl Game {
             self.attract_timer -= 1;
         }
 
-        let dir = self.shortest_lane_dir(self.claw_lane, self.attract_target_lane);
+        let dir = self.shortest_lane_dir(self.claw_lane, self.attract_target_lane) as f32
+            * self.well.cw_sign();
         FrameInput {
-            left: dir < 0,
-            right: dir > 0,
-            fire: dir == 0 || (self.frame % 12 < 3),
+            left: dir < 0.0,
+            right: dir > 0.0,
+            fire: dir == 0.0 || (self.frame % 12 < 3),
             ..Default::default()
         }
     }
@@ -2556,12 +2607,18 @@ impl Game {
             Color::Green,
             0.85,
         );
-        let rot_label = if self.rotary_enabled {
+        let rot_label = if self.pad_connected {
+            if self.rotary_enabled || self.settings.spinner_mode == SpinnerMode::AlwaysOn {
+                "FIGHTBOX R5 READY   O/B9: OPTIONS   F11: FULL"
+            } else {
+                "USB PAD DETECTED   B0/B8: PLAY   O/B9: OPTIONS"
+            }
+        } else if self.rotary_enabled {
             "O: OPTIONS   R: SPINNER ON   F11: FULL"
         } else {
             "O: OPTIONS   R: SPINNER OFF   F11: FULL"
         };
-        fb.draw_text_centered(rot_label, 0.0, -572.0, 0.56, Color::Turquoise, 0.85);
+        fb.draw_text_centered(rot_label, 0.0, -572.0, 0.54, Color::Turquoise, 0.85);
         fb.draw_text_centered("# 1981 ATARI", 0.0, -630.0, 0.75, Color::Blue, 0.9);
     }
 
@@ -2771,12 +2828,40 @@ impl Game {
         let pose = ((self.spinner_test_lane_f.fract().clamp(0.0, 0.999) * 8.0) as usize).min(7);
         draw_lane_model(fb, p0, u, perp, MODEL_CLAW[pose], Color::Yellow, 1.35, true);
 
-        // Live HID telemetry bar
+        // Live HID telemetry bar (mouse/spinner X/Y + FightBox R5 USB joystick buttons!)
         let telem = format!(
             "DX:{:+.0}  DY:{:+.0}  TOT X:{:.0} Y:{:.0}",
             self.spinner_last_dx, self.spinner_last_dy, self.spinner_total_dx, self.spinner_total_dy
         );
-        fb.draw_text_centered(&telem, 0.0, 155.0, 0.62, Color::Turquoise, 1.0);
+        fb.draw_text_centered(&telem, 0.0, 175.0, 0.58, Color::Turquoise, 1.0);
+
+        // Live FightBox R5 USB controller & button badges (B0, B1, B2, B3, B8, B9)
+        let pad_hdr = if self.pad_connected {
+            let short = if self.pad_name.len() > 26 {
+                &self.pad_name[..26]
+            } else {
+                &self.pad_name
+            };
+            format!("PAD: {short}")
+        } else {
+            "PAD: NOT DETECTED".to_string()
+        };
+        fb.draw_text_centered(
+            &pad_hdr,
+            0.0,
+            135.0,
+            0.52,
+            if self.pad_connected { Color::Green } else { Color::Red },
+            0.95,
+        );
+        const R5_BTNS: [u8; 6] = [0, 1, 2, 3, 8, 9];
+        for (idx, &b) in R5_BTNS.iter().enumerate() {
+            let bx = -250.0 + idx as f32 * 100.0;
+            let active = (self.pad_held_mask & (1u32 << b)) != 0;
+            let col = if active { Color::Yellow } else { Color::Blue };
+            let inten = if active { 1.4 } else { 0.75 };
+            fb.draw_text_centered(&format!("[B{b}]"), bx, 95.0, 0.56, col, inten);
+        }
 
         if self.spinner_calibrating {
             let cal_counts = match self.settings.spinner_axis {
@@ -2814,7 +2899,7 @@ impl Game {
         }
 
         if let Some((ref msg, _)) = self.spinner_status_msg {
-            fb.draw_text_centered(msg, 0.0, 95.0, 0.72, Color::Yellow, 1.25);
+            fb.draw_text_centered(msg, 0.0, 58.0, 0.68, Color::Yellow, 1.25);
         }
 
         let sens_str = format!(
@@ -2898,11 +2983,11 @@ impl Game {
         };
 
         let rows: [(&str, String); 7] = [
-            ("FIRE", fmt(self.settings.bind_fire, "SPACE")),
-            ("SUPERZAPPER", fmt(self.settings.bind_superzapper, "SHIFT")),
-            ("START 1P", fmt(self.settings.bind_start_1p, "ENTER")),
+            ("FIRE", fmt(self.settings.bind_fire, "SPACE / B0 / B2")),
+            ("SUPERZAPPER", fmt(self.settings.bind_superzapper, "SHIFT / B1 / B3")),
+            ("START 1P", fmt(self.settings.bind_start_1p, "ENTER / B8")),
             ("START 2P", fmt(self.settings.bind_start_2p, "2")),
-            ("PAUSE", fmt(self.settings.bind_pause, "P")),
+            ("PAUSE", fmt(self.settings.bind_pause, "P / B8")),
             ("CLEAR CUSTOM BINDS", String::new()),
             ("BACK TO OPTIONS", String::new()),
         ];

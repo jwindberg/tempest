@@ -74,13 +74,24 @@ impl Color {
     }
 }
 
+const GLOW_W: usize = SCREEN_W / 2;
+const GLOW_H: usize = SCREEN_H / 2;
+
 /// Software XRGB8888 framebuffer (`0x00RRGGBB`, ready for `softbuffer`).
 pub struct Framebuffer {
     pub pixels: Vec<u32>,
-    /// Linear floating-point or u16 accumulation buffer for crisp additive vector glow.
+    /// Linear u16 accumulation buffer for crisp additive vector glow.
     accum_r: Vec<u16>,
     accum_g: Vec<u16>,
     accum_b: Vec<u16>,
+    /// Reusable half-resolution phosphor bloom scratch buffers (zero per-frame heap allocs).
+    glow_r: Vec<u16>,
+    glow_g: Vec<u16>,
+    glow_b: Vec<u16>,
+    blur_r: Vec<u16>,
+    blur_g: Vec<u16>,
+    blur_b: Vec<u16>,
+    row_has_glow: [bool; GLOW_H],
     pub glow_enabled: bool,
     pub beam_brightness: f32,
 }
@@ -88,11 +99,19 @@ pub struct Framebuffer {
 impl Framebuffer {
     pub fn new() -> Self {
         let len = SCREEN_W * SCREEN_H;
+        let glen = GLOW_W * GLOW_H;
         Self {
             pixels: vec![0; len],
             accum_r: vec![0; len],
             accum_g: vec![0; len],
             accum_b: vec![0; len],
+            glow_r: vec![0; glen],
+            glow_g: vec![0; glen],
+            glow_b: vec![0; glen],
+            blur_r: vec![0; glen],
+            blur_g: vec![0; glen],
+            blur_b: vec![0; glen],
+            row_has_glow: [false; GLOW_H],
             glow_enabled: true,
             beam_brightness: 1.0,
         }
@@ -309,96 +328,142 @@ impl Framebuffer {
     }
 
     /// Resolve the additive vector accumulation buffer into XRGB8888 pixels with optional
-    /// Quadrascan CRT phosphor bloom (fast 2-pass separable halo + hot-core tone mapping).
+    /// Quadrascan CRT phosphor bloom (zero-allocation, branchless SIMD-friendly passes).
     pub fn resolve(&mut self) {
         let len = SCREEN_W * SCREEN_H;
         if !self.glow_enabled {
+            let ar = &self.accum_r[..len];
+            let ag = &self.accum_g[..len];
+            let ab = &self.accum_b[..len];
+            let px = &mut self.pixels[..len];
             for i in 0..len {
-                let r = self.accum_r[i].min(255) as u32;
-                let g = self.accum_g[i].min(255) as u32;
-                let b = self.accum_b[i].min(255) as u32;
-                self.pixels[i] = (r << 16) | (g << 8) | b;
+                let r = ar[i].min(255) as u32;
+                let g = ag[i].min(255) as u32;
+                let b = ab[i].min(255) as u32;
+                px[i] = (r << 16) | (g << 8) | b;
             }
             return;
         }
 
-        // Fast 1/2-res phosphor glow halo (3x3 tent blur on downsampled buffer)
-        let gw = SCREEN_W / 2;
-        let gh = SCREEN_H / 2;
-        let mut gr = vec![0u16; gw * gh];
-        let mut gg = vec![0u16; gw * gh];
-        let mut gb = vec![0u16; gw * gh];
+        // Fast 1/2-res phosphor glow halo using reusable scratch buffers (zero heap allocations)
+        let gw = GLOW_W;
+        let gh = GLOW_H;
 
         for y in 0..gh {
             let sy = y * 2;
             let row0 = sy * SCREEN_W;
             let row1 = (sy + 1) * SCREEN_W;
             let grow = y * gw;
+            let ar0 = &self.accum_r[row0..row0 + SCREEN_W];
+            let ar1 = &self.accum_r[row1..row1 + SCREEN_W];
+            let ag0 = &self.accum_g[row0..row0 + SCREEN_W];
+            let ag1 = &self.accum_g[row1..row1 + SCREEN_W];
+            let ab0 = &self.accum_b[row0..row0 + SCREEN_W];
+            let ab1 = &self.accum_b[row1..row1 + SCREEN_W];
+            let gr = &mut self.glow_r[grow..grow + gw];
+            let gg = &mut self.glow_g[grow..grow + gw];
+            let gb = &mut self.glow_b[grow..grow + gw];
+            let mut row_or = 0u16;
             for x in 0..gw {
                 let sx = x * 2;
-                let sr = self.accum_r[row0 + sx]
-                    + self.accum_r[row0 + sx + 1]
-                    + self.accum_r[row1 + sx]
-                    + self.accum_r[row1 + sx + 1];
-                let sg = self.accum_g[row0 + sx]
-                    + self.accum_g[row0 + sx + 1]
-                    + self.accum_g[row1 + sx]
-                    + self.accum_g[row1 + sx + 1];
-                let sb = self.accum_b[row0 + sx]
-                    + self.accum_b[row0 + sx + 1]
-                    + self.accum_b[row1 + sx]
-                    + self.accum_b[row1 + sx + 1];
-                gr[grow + x] = (sr >> 2).min(400);
-                gg[grow + x] = (sg >> 2).min(400);
-                gb[grow + x] = (sb >> 2).min(400);
+                let r = ((ar0[sx] + ar0[sx + 1] + ar1[sx] + ar1[sx + 1]) >> 2).min(400);
+                let g = ((ag0[sx] + ag0[sx + 1] + ag1[sx] + ag1[sx + 1]) >> 2).min(400);
+                let b = ((ab0[sx] + ab0[sx + 1] + ab1[sx] + ab1[sx + 1]) >> 2).min(400);
+                gr[x] = r;
+                gg[x] = g;
+                gb[x] = b;
+                row_or |= r | g | b;
             }
+            self.row_has_glow[y] = row_or != 0;
         }
 
-        // Horizontal blur pass
-        let mut hr = vec![0u16; gw * gh];
-        let mut hg = vec![0u16; gw * gh];
-        let mut hb = vec![0u16; gw * gh];
+        // Horizontal blur pass (skip completely black rows via fast memset; branchless inner loop)
         for y in 0..gh {
             let row = y * gw;
+            if !self.row_has_glow[y] {
+                self.blur_r[row..row + gw].fill(0);
+                self.blur_g[row..row + gw].fill(0);
+                self.blur_b[row..row + gw].fill(0);
+                continue;
+            }
+            let sr = &self.glow_r[row..row + gw];
+            let sg = &self.glow_g[row..row + gw];
+            let sb = &self.glow_b[row..row + gw];
+            let dr = &mut self.blur_r[row..row + gw];
+            let dg = &mut self.blur_g[row..row + gw];
+            let db = &mut self.blur_b[row..row + gw];
+            dr[0] = 0;
+            dg[0] = 0;
+            db[0] = 0;
+            dr[gw - 1] = 0;
+            dg[gw - 1] = 0;
+            db[gw - 1] = 0;
             for x in 1..(gw - 1) {
-                let i = row + x;
-                hr[i] = (gr[i - 1] + (gr[i] << 1) + gr[i + 1]) >> 2;
-                hg[i] = (gg[i - 1] + (gg[i] << 1) + gg[i + 1]) >> 2;
-                hb[i] = (gb[i - 1] + (gb[i] << 1) + gb[i + 1]) >> 2;
+                dr[x] = (sr[x - 1] + (sr[x] << 1) + sr[x + 1]) >> 2;
+                dg[x] = (sg[x - 1] + (sg[x] << 1) + sg[x + 1]) >> 2;
+                db[x] = (sb[x - 1] + (sb[x] << 1) + sb[x + 1]) >> 2;
             }
         }
 
-        // Vertical blur pass into gr/gg/gb
+        // Vertical blur pass back into glow_r/g/b (branchless SIMD-friendly inner loop)
         for y in 1..(gh - 1) {
             let row = y * gw;
+            if !self.row_has_glow[y - 1] && !self.row_has_glow[y] && !self.row_has_glow[y + 1] {
+                self.glow_r[row..row + gw].fill(0);
+                self.glow_g[row..row + gw].fill(0);
+                self.glow_b[row..row + gw].fill(0);
+                continue;
+            }
+            let r_up = &self.blur_r[(y - 1) * gw..y * gw];
+            let r_md = &self.blur_r[row..row + gw];
+            let r_dn = &self.blur_r[(y + 1) * gw..(y + 2) * gw];
+            let g_up = &self.blur_g[(y - 1) * gw..y * gw];
+            let g_md = &self.blur_g[row..row + gw];
+            let g_dn = &self.blur_g[(y + 1) * gw..(y + 2) * gw];
+            let b_up = &self.blur_b[(y - 1) * gw..y * gw];
+            let b_md = &self.blur_b[row..row + gw];
+            let b_dn = &self.blur_b[(y + 1) * gw..(y + 2) * gw];
+            let dr = &mut self.glow_r[row..row + gw];
+            let dg = &mut self.glow_g[row..row + gw];
+            let db = &mut self.glow_b[row..row + gw];
             for x in 0..gw {
-                let i = row + x;
-                gr[i] = (hr[i - gw] + (hr[i] << 1) + hr[i + gw]) >> 2;
-                gg[i] = (hg[i - gw] + (hg[i] << 1) + hg[i + gw]) >> 2;
-                gb[i] = (hb[i - gw] + (hb[i] << 1) + hb[i + gw]) >> 2;
+                dr[x] = (r_up[x] + (r_md[x] << 1) + r_dn[x]) >> 2;
+                dg[x] = (g_up[x] + (g_md[x] << 1) + g_dn[x]) >> 2;
+                db[x] = (b_up[x] + (b_md[x] << 1) + b_dn[x]) >> 2;
             }
         }
 
-        // Composite core + phosphor halo + hot white-core bloom
+        // Composite core + phosphor halo + hot white-core bloom (100% branchless inner loop!)
         for y in 0..SCREEN_H {
             let gy = (y >> 1).min(gh - 1);
-            let grow = gy * gw;
             let row = y * SCREEN_W;
+            let row_active = self.row_has_glow[gy]
+                || (gy > 0 && self.row_has_glow[gy - 1])
+                || (gy + 1 < gh && self.row_has_glow[gy + 1]);
+            if !row_active {
+                self.pixels[row..row + SCREEN_W].fill(0);
+                continue;
+            }
+            let grow = gy * gw;
+            let ar = &self.accum_r[row..row + SCREEN_W];
+            let ag = &self.accum_g[row..row + SCREEN_W];
+            let ab = &self.accum_b[row..row + SCREEN_W];
+            let gr = &self.glow_r[grow..grow + gw];
+            let gg = &self.glow_g[grow..grow + gw];
+            let gb = &self.glow_b[grow..grow + gw];
+            let dst = &mut self.pixels[row..row + SCREEN_W];
             for x in 0..SCREEN_W {
-                let i = row + x;
-                let gi = grow + (x >> 1).min(gw - 1);
-                let mut r = self.accum_r[i] + ((gr[gi] * 3) >> 2);
-                let mut g = self.accum_g[i] + ((gg[gi] * 3) >> 2);
-                let mut b = self.accum_b[i] + ((gb[gi] * 3) >> 2);
-                // Overdriven CRT beam bleeds slightly toward white
-                let over_r = r.saturating_sub(255) >> 2;
-                let over_g = g.saturating_sub(255) >> 2;
-                let over_b = b.saturating_sub(255) >> 2;
-                let spill = over_r + over_g + over_b;
-                r = (r + spill).min(255);
-                g = (g + spill).min(255);
-                b = (b + spill).min(255);
-                self.pixels[i] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                let gx = x >> 1;
+                let r0 = ar[x] + ((gr[gx] * 3) >> 2);
+                let g0 = ag[x] + ((gg[gx] * 3) >> 2);
+                let b0 = ab[x] + ((gb[gx] * 3) >> 2);
+                let spill = (r0.saturating_sub(255) >> 2)
+                    + (g0.saturating_sub(255) >> 2)
+                    + (b0.saturating_sub(255) >> 2);
+                let r = (r0 + spill).min(255) as u32;
+                let g = (g0 + spill).min(255) as u32;
+                let b = (b0 + spill).min(255) as u32;
+                dst[x] = (r << 16) | (g << 8) | b;
             }
         }
     }

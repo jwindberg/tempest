@@ -433,6 +433,31 @@ impl Well {
         }
     }
 
+    /// Return `+1.0` or `-1.0` so positive input (spinning clockwise / pressing Right)
+    /// ALWAYS moves clockwise around closed wells and left-to-right across open wells.
+    pub fn cw_sign(&self) -> f32 {
+        if self.def.open {
+            if self.def.xs[15] >= self.def.xs[0] {
+                1.0
+            } else {
+                -1.0
+            }
+        } else {
+            // Shoelace signed area in Atari (+X right, +Z up) coordinates:
+            // positive area = CCW rail winding -> clockwise is -1.0; negative = CW -> +1.0.
+            let mut area2 = 0.0f32;
+            for i in 0..16 {
+                let j = (i + 1) % 16;
+                let x0 = self.def.xs[i] as f32;
+                let z0 = self.def.zs[i] as f32;
+                let x1 = self.def.xs[j] as f32;
+                let z1 = self.def.zs[j] as f32;
+                area2 += x0 * z1 - x1 * z0;
+            }
+            if area2 >= 0.0 { -1.0 } else { 1.0 }
+        }
+    }
+
     /// Return the default resting eye Y (negative).
     pub fn rest_eye_y(&self) -> f32 {
         -(self.def.eye_y_pos as f32)

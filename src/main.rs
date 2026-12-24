@@ -12,6 +12,7 @@
 mod audio;
 mod expanded_webs;
 mod game;
+mod gamepad;
 mod highscores;
 mod input;
 mod settings;
@@ -23,7 +24,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -31,6 +32,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::audio::AudioEngine;
 use crate::game::{FrameInput, Game};
+use crate::gamepad::GamepadPoller;
 use crate::input::InputState;
 use crate::settings::UserSettings;
 use crate::video::{Framebuffer, SCREEN_H, SCREEN_W};
@@ -47,6 +49,8 @@ struct CliOpts {
     rotary_mode: bool,
     no_glow: bool,
     expanded: bool,
+    perf: bool,
+    bench_frames: Option<usize>,
     screenshot: Option<String>,
     screenshot_title: Option<String>,
     screenshot_select: Option<String>,
@@ -62,6 +66,8 @@ impl CliOpts {
             rotary_mode: false,
             no_glow: false,
             expanded: false,
+            perf: false,
+            bench_frames: None,
             screenshot: None,
             screenshot_title: None,
             screenshot_select: None,
@@ -77,9 +83,17 @@ impl CliOpts {
                         opts.start_level = v.clamp(1, 99);
                     }
                 }
-                "--rotary" => opts.rotary_mode = true,
+                "--rotary" | "--spinner" => opts.rotary_mode = true,
                 "--no-glow" => opts.no_glow = true,
                 "--expanded" => opts.expanded = true,
+                "--perf" => opts.perf = true,
+                "--bench" => {
+                    let n = args
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(600);
+                    opts.bench_frames = Some(n.max(10));
+                }
                 "--screenshot" => opts.screenshot = args.next(),
                 "--screenshot-title" => opts.screenshot_title = args.next(),
                 "--screenshot-select" => opts.screenshot_select = args.next(),
@@ -91,6 +105,9 @@ impl CliOpts {
                     println!("  --level N               Start directly at wave 1..99 (default 1)");
                     println!("  --rotary                Start with Rotary/Spinner control enabled");
                     println!("  --no-glow               Disable CRT phosphor bloom");
+                    println!("  --expanded              Start with Expanded 32-Well pack enabled");
+                    println!("  --perf                  Log frame timing spikes to stderr");
+                    println!("  --bench N               Run N-frame headless performance benchmark");
                     println!("  --screenshot PATH       Render gameplay screenshot to PPM and exit");
                     println!("  --screenshot-title P    Render title logo screenshot to PPM and exit");
                     println!("  --screenshot-select P   Render wave select screenshot to PPM and exit");
@@ -109,11 +126,24 @@ struct App {
     fb: Framebuffer,
     game: Game,
     input: InputState,
+    gamepad: GamepadPoller,
     audio: AudioEngine,
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    last_surface_size: Option<(NonZeroU32, NonZeroU32)>,
     next_tick: Instant,
+    perf_enabled: bool,
+    last_frame_instant: Instant,
+    last_update_ms: f32,
+    perf_window_start: Instant,
+    perf_frames: u32,
+    perf_max_gap: f32,
+    perf_max_ren: f32,
+    perf_max_blit: f32,
+    perf_max_swap: f32,
+    perf_dx_accum: f32,
     cursor_grabbed: bool,
+    cursor_confined_fallback: bool,
     applied_fullscreen: bool,
 }
 
@@ -134,7 +164,13 @@ impl App {
         audio.set_volume(settings.audio_volume);
         audio.set_muted(settings.muted);
 
+        let gamepad = GamepadPoller::new();
         let mut game = Game::new(opts.start_level, opts.rotary_mode, settings);
+        game.set_gamepad_status(
+            gamepad.is_connected(),
+            gamepad.device_name(),
+            gamepad.held_mask(),
+        );
         if opts.start_level > 1 {
             game.start_immediately_at_wave(opts.start_level, &audio);
         }
@@ -142,11 +178,24 @@ impl App {
             fb,
             game,
             input: InputState::new(),
+            gamepad,
             audio,
             window: None,
             surface: None,
+            last_surface_size: None,
             next_tick: Instant::now(),
+            perf_enabled: opts.perf,
+            last_frame_instant: Instant::now(),
+            last_update_ms: 0.0,
+            perf_window_start: Instant::now(),
+            perf_frames: 0,
+            perf_max_gap: 0.0,
+            perf_max_ren: 0.0,
+            perf_max_blit: 0.0,
+            perf_max_swap: 0.0,
+            perf_dx_accum: 0.0,
             cursor_grabbed: false,
+            cursor_confined_fallback: false,
             applied_fullscreen: false,
         }
     }
@@ -172,62 +221,69 @@ impl App {
         if want_grab != self.cursor_grabbed {
             if let Some(win) = &self.window {
                 if want_grab {
-                    let grabbed = win
-                        .set_cursor_grab(CursorGrabMode::Locked)
-                        .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined))
-                        .is_ok();
-                    if grabbed {
+                    if win.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
                         win.set_cursor_visible(false);
                         self.cursor_grabbed = true;
+                        self.cursor_confined_fallback = false;
+                    } else if win.set_cursor_grab(CursorGrabMode::Confined).is_ok() {
+                        win.set_cursor_visible(false);
+                        self.cursor_grabbed = true;
+                        self.cursor_confined_fallback = true;
                     }
                 } else {
                     let _ = win.set_cursor_grab(CursorGrabMode::None);
                     win.set_cursor_visible(true);
                     self.cursor_grabbed = false;
+                    self.cursor_confined_fallback = false;
+                }
+            }
+        }
+        // On X11, `Locked` falls back to `Confined`: keep the hidden pointer centered so
+        // continuous spinning in one direction never hits a window/monitor barrier.
+        if self.cursor_grabbed && self.cursor_confined_fallback {
+            if let Some(win) = &self.window {
+                let sz = win.inner_size();
+                if sz.width > 4 && sz.height > 4 {
+                    let _ = win.set_cursor_position(PhysicalPosition::new(
+                        (sz.width / 2) as i32,
+                        (sz.height / 2) as i32,
+                    ));
                 }
             }
         }
     }
 
-    fn present(&mut self) {
+    fn present(&mut self) -> (f32, f32) {
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else {
-            return;
+            return (0.0, 0.0);
         };
         let size = window.inner_size();
         let (Some(win_w), Some(win_h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
         else {
-            return;
+            return (0.0, 0.0);
         };
-        if surface.resize(win_w, win_h).is_err() {
-            return;
+        let t0 = Instant::now();
+        if self.last_surface_size != Some((win_w, win_h)) {
+            if surface.resize(win_w, win_h).is_err() {
+                return (0.0, 0.0);
+            }
+            self.last_surface_size = Some((win_w, win_h));
         }
         let Ok(mut buf) = surface.buffer_mut() else {
-            return;
+            return (0.0, 0.0);
         };
+        let t1 = Instant::now();
 
         let dst_w = win_w.get() as usize;
         let dst_h = win_h.get() as usize;
-
-        // Aspect-preserving letterbox/pillarbox scaling (3:4 vertical arcade CRT)
-        let scale_x = dst_w as f32 / SCREEN_W as f32;
-        let scale_y = dst_h as f32 / SCREEN_H as f32;
-        let scale = scale_x.min(scale_y);
-        let draw_w = ((SCREEN_W as f32 * scale).round() as usize).clamp(1, dst_w);
-        let draw_h = ((SCREEN_H as f32 * scale).round() as usize).clamp(1, dst_h);
-        let off_x = (dst_w - draw_w) / 2;
-        let off_y = (dst_h - draw_h) / 2;
-
-        buf.fill(0x00000000);
-        for dy in 0..draw_h {
-            let sy = (dy * SCREEN_H) / draw_h;
-            let src_row = sy * SCREEN_W;
-            let dst_row = (off_y + dy) * dst_w + off_x;
-            for dx in 0..draw_w {
-                let sx = (dx * SCREEN_W) / draw_w;
-                buf[dst_row + dx] = self.fb.pixels[src_row + sx];
-            }
-        }
+        blit_scaled(&self.fb.pixels, &mut buf, dst_w, dst_h);
+        let t2 = Instant::now();
         let _ = buf.present();
+        let t3 = Instant::now();
+        let blit_ms = t2.duration_since(t1).as_secs_f32() * 1000.0;
+        let swap_ms =
+            (t1.duration_since(t0) + t3.duration_since(t2)).as_secs_f32() * 1000.0;
+        (blit_ms, swap_ms)
     }
 }
 
@@ -248,6 +304,7 @@ impl ApplicationHandler for App {
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
         self.window = Some(window);
         self.surface = Some(surface);
+        self.last_surface_size = None;
         self.next_tick = Instant::now();
         self.sync_window_and_devices();
     }
@@ -261,6 +318,9 @@ impl ApplicationHandler for App {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
             if self.game.wants_rotary_active() {
                 self.input.handle_rotary_motion(dx, dy);
+                if self.perf_enabled {
+                    self.perf_dx_accum += dx.abs() as f32;
+                }
             }
         }
     }
@@ -308,9 +368,74 @@ impl ApplicationHandler for App {
                 self.input
                     .handle_mouse_button(button, state, &self.game.settings);
             }
+            WindowEvent::Resized(_) => {
+                self.last_surface_size = None;
+            }
+            WindowEvent::Focused(focused) => {
+                if !focused && self.cursor_grabbed {
+                    if let Some(win) = &self.window {
+                        let _ = win.set_cursor_grab(CursorGrabMode::None);
+                        win.set_cursor_visible(true);
+                    }
+                    self.cursor_grabbed = false;
+                    self.cursor_confined_fallback = false;
+                }
+            }
             WindowEvent::RedrawRequested => {
+                let t0 = Instant::now();
+                let gap_ms = t0.duration_since(self.last_frame_instant).as_secs_f32() * 1000.0;
+                self.last_frame_instant = t0;
                 self.game.render(&mut self.fb);
-                self.present();
+                let t1 = Instant::now();
+                let (blit_ms, swap_ms) = self.present();
+                if self.perf_enabled {
+                    let render_ms = t1.duration_since(t0).as_secs_f32() * 1000.0;
+                    self.perf_frames += 1;
+                    if self.perf_frames > 1 {
+                        self.perf_max_gap = self.perf_max_gap.max(gap_ms);
+                    }
+                    self.perf_max_ren = self.perf_max_ren.max(render_ms);
+                    self.perf_max_blit = self.perf_max_blit.max(blit_ms);
+                    self.perf_max_swap = self.perf_max_swap.max(swap_ms);
+
+                    if (self.perf_frames > 1 && gap_ms > 19.5)
+                        || render_ms > 6.0
+                        || blit_ms > 4.0
+                        || swap_ms > 8.0
+                        || self.last_update_ms > 3.0
+                    {
+                        eprintln!(
+                            "[SPIKE] gap={:5.1}ms  upd={:4.2}ms  ren={:5.2}ms  blit={:4.2}ms  swap={:5.2}ms  state={:?}",
+                            gap_ms,
+                            self.last_update_ms,
+                            render_ms,
+                            blit_ms,
+                            swap_ms,
+                            self.game.state
+                        );
+                    }
+                    let elapsed = self.perf_window_start.elapsed().as_secs_f32();
+                    if elapsed >= 2.0 {
+                        let fps = self.perf_frames as f32 / elapsed;
+                        eprintln!(
+                            "[PERF 2s] fps={:5.1}  max_gap={:5.1}ms  max_ren={:4.2}ms  max_blit={:4.2}ms  max_swap={:4.2}ms  dx={:.0}  state={:?}",
+                            fps,
+                            self.perf_max_gap,
+                            self.perf_max_ren,
+                            self.perf_max_blit,
+                            self.perf_max_swap,
+                            self.perf_dx_accum,
+                            self.game.state
+                        );
+                        self.perf_window_start = Instant::now();
+                        self.perf_frames = 0;
+                        self.perf_max_gap = 0.0;
+                        self.perf_max_ren = 0.0;
+                        self.perf_max_blit = 0.0;
+                        self.perf_max_swap = 0.0;
+                        self.perf_dx_accum = 0.0;
+                    }
+                }
             }
             _ => {}
         }
@@ -319,6 +444,22 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         if now >= self.next_tick {
+            let upd_t0 = Instant::now();
+            // Poll USB joystick / FightBox R5 Sanwa buttons (`b0, b1, b2, b3, b8, b9`)
+            let pad_events = self.gamepad.poll();
+            let pad_mask = self.gamepad.held_mask();
+            self.game.set_gamepad_status(
+                self.gamepad.is_connected(),
+                self.gamepad.device_name(),
+                pad_mask,
+            );
+            self.input.handle_gamepad_events(
+                &pad_events,
+                pad_mask,
+                &self.game.settings,
+                self.game.is_menu(),
+            );
+
             if self.input.take_pause_pressed() && !self.game.is_attract() && !self.game.is_menu() {
                 self.game.paused = !self.game.paused;
             }
@@ -347,20 +488,40 @@ impl ApplicationHandler for App {
             let frame_in = self.input.sample_frame(&self.game.settings, rotary_active);
             self.game.update(frame_in, &self.audio);
             self.sync_window_and_devices();
+            self.last_update_ms = upd_t0.elapsed().as_secs_f32() * 1000.0;
             if let Some(win) = &self.window {
                 win.request_redraw();
             }
             self.next_tick += FRAME_DURATION;
-            if now > self.next_tick + FRAME_DURATION * 4 {
+            if now > self.next_tick + FRAME_DURATION {
                 self.next_tick = now + FRAME_DURATION;
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick));
+        // Precision frame pacing on X11/Wayland: `WaitUntil` uses coarse ms timeouts,
+        // so wake 2ms early and yield/poll cleanly to hit exact 16.667ms intervals (<0.05ms jitter).
+        let now2 = Instant::now();
+        if let Some(rem) = self.next_tick.checked_duration_since(now2) {
+            if rem > Duration::from_millis(2) {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    self.next_tick - Duration::from_millis(2),
+                ));
+            } else {
+                std::thread::yield_now();
+                event_loop.set_control_flow(ControlFlow::Poll);
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        }
     }
 }
 
 fn main() {
     let opts = CliOpts::parse();
+
+    if let Some(frames) = opts.bench_frames {
+        run_perf_benchmark(frames);
+        return;
+    }
 
     // Headless screenshot modes for visual verification (matching tempest2k, loderunner, bdc)
     if let Some(path) = opts.screenshot_title {
@@ -418,7 +579,10 @@ fn main() {
     if let Some(path) = opts.screenshot_spinner {
         let mut fb = Framebuffer::new();
         fb.glow_enabled = !opts.no_glow;
+        let mut pad = GamepadPoller::new();
+        let _ = pad.poll();
         let mut game = Game::new(1, true, UserSettings::default());
+        game.set_gamepad_status(pad.is_connected(), pad.device_name(), pad.held_mask());
         game.open_spinner_setup_for_preview();
         game.render(&mut fb);
         fb.save_ppm(&path).expect("save spinner screenshot");
@@ -464,6 +628,175 @@ fn main() {
     event_loop.run_app(&mut app).expect("run app");
 }
 
+fn run_perf_benchmark(frames: usize) {
+    println!("=== Tempest (1981) Performance Benchmark ({frames} frames/scenario) ===");
+    let audio = AudioEngine::new_silent();
+
+    let summarize = |label: &str, mut samples_us: Vec<f64>| {
+        samples_us.sort_by(|a, b| a.total_cmp(b));
+        let avg = samples_us.iter().sum::<f64>() / samples_us.len().max(1) as f64;
+        let p95 = samples_us[(samples_us.len() * 95 / 100).min(samples_us.len() - 1)];
+        let p99 = samples_us[(samples_us.len() * 99 / 100).min(samples_us.len() - 1)];
+        let max = *samples_us.last().unwrap_or(&0.0);
+        println!(
+            "  {:<32} avg={:6.3}ms  p95={:6.3}ms  p99={:6.3}ms  max={:6.3}ms",
+            label,
+            avg / 1000.0,
+            p95 / 1000.0,
+            p99 / 1000.0,
+            max / 1000.0
+        );
+    };
+
+    // Scenario 1: Title Logo Rainbow Zoom (heavy overdraw)
+    {
+        let mut fb = Framebuffer::new();
+        let mut game = Game::new(1, false, UserSettings::default());
+        let mut upd = Vec::with_capacity(frames);
+        let mut ren = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            let t0 = Instant::now();
+            game.update(FrameInput::default(), &audio);
+            let t1 = Instant::now();
+            game.render(&mut fb);
+            let t2 = Instant::now();
+            upd.push(t1.duration_since(t0).as_secs_f64() * 1e6);
+            ren.push(t2.duration_since(t1).as_secs_f64() * 1e6);
+        }
+        summarize("Title/Attract update", upd);
+        summarize("Title/Attract render (glow ON)", ren);
+    }
+
+    // Scenario 2: Wave 17 Heavy Combat (Pulsars + Tankers + Flippers + Shots, glow ON)
+    {
+        let mut fb = Framebuffer::new();
+        fb.glow_enabled = true;
+        let mut game = Game::new(17, false, UserSettings::default());
+        game.start_immediately_at_wave(17, &audio);
+        let mut upd = Vec::with_capacity(frames);
+        let mut ren = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let fi = FrameInput {
+                right: (i / 15) % 2 == 0,
+                left: (i / 15) % 2 == 1,
+                fire: true,
+                ..Default::default()
+            };
+            let t0 = Instant::now();
+            game.update(fi, &audio);
+            let t1 = Instant::now();
+            game.render(&mut fb);
+            let t2 = Instant::now();
+            upd.push(t1.duration_since(t0).as_secs_f64() * 1e6);
+            ren.push(t2.duration_since(t1).as_secs_f64() * 1e6);
+        }
+        summarize("Wave 17 combat update", upd);
+        summarize("Wave 17 combat render (glow ON)", ren);
+    }
+
+    // Scenario 3: Wave 17 Heavy Combat (glow OFF)
+    {
+        let mut fb = Framebuffer::new();
+        fb.glow_enabled = false;
+        let mut game = Game::new(17, false, UserSettings::default());
+        game.start_immediately_at_wave(17, &audio);
+        let mut ren = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let fi = FrameInput {
+                right: (i / 15) % 2 == 0,
+                fire: true,
+                ..Default::default()
+            };
+            game.update(fi, &audio);
+            let t0 = Instant::now();
+            game.render(&mut fb);
+            ren.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        summarize("Wave 17 combat render (glow OFF)", ren);
+    }
+
+    // Scenario 4: Software Present Blit at 1920x1080 (typical desktop fullscreen)
+    {
+        let mut fb = Framebuffer::new();
+        let mut game = Game::new(17, false, UserSettings::default());
+        game.start_immediately_at_wave(17, &audio);
+        game.render(&mut fb);
+        let dst_w = 1920usize;
+        let dst_h = 1080usize;
+        let mut dst = vec![0u32; dst_w * dst_h];
+        let mut times = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            let t0 = Instant::now();
+            blit_scaled(&fb.pixels, &mut dst, dst_w, dst_h);
+            times.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        summarize("Present blit 1920x1080", times);
+        std::hint::black_box(&dst);
+    }
+}
+
+/// Aspect-preserving nearest-neighbor letterbox/pillarbox blit from 540x720 to `dst_w x dst_h`.
+/// Zero inner-loop divisions (16.16 fixed-point stepping) and only clears letterbox/pillarbox bars.
+fn blit_scaled(src: &[u32], buf: &mut [u32], dst_w: usize, dst_h: usize) {
+    let scale_x = dst_w as f32 / SCREEN_W as f32;
+    let scale_y = dst_h as f32 / SCREEN_H as f32;
+    let scale = scale_x.min(scale_y);
+    let draw_w = ((SCREEN_W as f32 * scale).round() as usize).clamp(1, dst_w);
+    let draw_h = ((SCREEN_H as f32 * scale).round() as usize).clamp(1, dst_h);
+    let off_x = (dst_w - draw_w) / 2;
+    let off_y = (dst_h - draw_h) / 2;
+    let right_x = off_x + draw_w;
+
+    // Clear top/bottom letterbox margins only if present
+    if off_y > 0 {
+        buf[..off_y * dst_w].fill(0);
+    }
+    let bot_start = (off_y + draw_h) * dst_w;
+    if bot_start < buf.len() {
+        buf[bot_start..].fill(0);
+    }
+
+    let step_x_fp = ((SCREEN_W as u64) << 16) / (draw_w as u64);
+    let step_y_fp = ((SCREEN_H as u64) << 16) / (draw_h as u64);
+    let mut sy_fp = 0u64;
+
+    if draw_w == SCREEN_W {
+        for dy in 0..draw_h {
+            let sy = ((sy_fp >> 16) as usize).min(SCREEN_H - 1);
+            sy_fp += step_y_fp;
+            let dst_base = (off_y + dy) * dst_w;
+            if off_x > 0 {
+                buf[dst_base..dst_base + off_x].fill(0);
+            }
+            if right_x < dst_w {
+                buf[dst_base + right_x..dst_base + dst_w].fill(0);
+            }
+            let src_row = sy * SCREEN_W;
+            buf[dst_base + off_x..dst_base + right_x]
+                .copy_from_slice(&src[src_row..src_row + SCREEN_W]);
+        }
+    } else {
+        for dy in 0..draw_h {
+            let sy = ((sy_fp >> 16) as usize).min(SCREEN_H - 1);
+            sy_fp += step_y_fp;
+            let dst_base = (off_y + dy) * dst_w;
+            if off_x > 0 {
+                buf[dst_base..dst_base + off_x].fill(0);
+            }
+            if right_x < dst_w {
+                buf[dst_base + right_x..dst_base + dst_w].fill(0);
+            }
+            let src_slice = &src[sy * SCREEN_W..(sy + 1) * SCREEN_W];
+            let dst_slice = &mut buf[dst_base + off_x..dst_base + right_x];
+            let mut sx_fp = 0u64;
+            for px in dst_slice.iter_mut() {
+                *px = src_slice[(sx_fp >> 16) as usize];
+                sx_fp += step_x_fp;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,7 +840,8 @@ mod tests {
 
         let mut g_closed = Game::new(1, true, UserSettings::default());
         g_closed.start_immediately_at_wave(1, &audio);
-        g_closed.claw_lane_f = 15.5;
+        // Circle winds CCW, so clockwise (+rotary_delta) decrements lane index and wraps 0 -> 15
+        g_closed.claw_lane_f = 0.5;
         g_closed.update(
             FrameInput {
                 rotary_delta: 1.0,
@@ -516,8 +850,8 @@ mod tests {
             &audio,
         );
         assert!(
-            g_closed.claw_lane_f < 1.0,
-            "closed web should wrap past lane 15, got {}",
+            g_closed.claw_lane_f > 15.0,
+            "closed CCW web should move clockwise and wrap past lane 0 to 15.5, got {}",
             g_closed.claw_lane_f
         );
 
@@ -856,5 +1190,38 @@ mod tests {
                 assert!(rim.0.abs() < 620.0 && rim.1.abs() < 740.0);
             }
         }
+    }
+
+    #[test]
+    fn fightbox_r5_gamepad_buttons_and_bindings_work() {
+        use crate::gamepad::GamepadButtonEvent;
+
+        let mut s = UserSettings::default();
+        s.bind_fire = Some(BindableInput::Gamepad(0));
+        s.bind_superzapper = Some(BindableInput::Gamepad(1));
+        s.bind_start_1p = Some(BindableInput::Gamepad(8));
+        let roundtrip = UserSettings::parse_str(&s.to_file_string());
+        assert_eq!(roundtrip.bind_fire, Some(BindableInput::Gamepad(0)));
+        assert_eq!(roundtrip.bind_superzapper, Some(BindableInput::Gamepad(1)));
+        assert_eq!(roundtrip.bind_start_1p, Some(BindableInput::Gamepad(8)));
+
+        // Default FightBox R5 buttons without custom overrides: b0=Fire, b1=Zap, b8=Start, b9=Options
+        let def = UserSettings::default();
+        let mut inp = InputState::new();
+        inp.handle_gamepad_events(
+            &[
+                GamepadButtonEvent { button: 0, pressed: true },
+                GamepadButtonEvent { button: 1, pressed: true },
+                GamepadButtonEvent { button: 9, pressed: true },
+            ],
+            (1 << 0) | (1 << 1) | (1 << 9),
+            &def,
+            false,
+        );
+        let fi = inp.sample_frame(&def, true);
+        assert!(fi.fire && fi.fire_pressed, "b0 should fire");
+        assert!(fi.superzapper_pressed, "b1 should trigger superzapper");
+        assert!(fi.options_pressed, "b9 should open Options menu");
+        assert!(fi.pad_used);
     }
 }

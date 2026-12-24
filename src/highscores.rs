@@ -114,14 +114,16 @@ impl HighScoreTable {
         let Some(path) = Self::save_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let mut out = format!("MAXWAVE\t{}\n", self.max_wave_reached);
         for e in &self.entries {
             out.push_str(&format!("{}\t{}\n", e.initials_str(), e.score));
         }
-        let _ = fs::write(path, out);
+        std::thread::spawn(move || {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(path, out);
+        });
     }
 
     pub fn top_score(&self) -> u32 {

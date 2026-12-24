@@ -7,8 +7,8 @@
 //! Gracefully degrades to silent mode if no audio device is available or when muted (`M`).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -18,20 +18,39 @@ const POKEY_BASE_HZ: f64 = 54_000.0;
 const MODSND_HZ: f64 = 250.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SoundEffect {
-    ClawMove,       // SIDLO: cursor crossed a lane
-    PlayerFire,     // SIDLA: player shot launch
-    EnemyExplode,   // SIDEX: enemy explosion
-    PlayerDie,      // SIDDI: player claw destroyed
-    BonusLife,      // SIDWP: special score / extra life chime
-    WarpTube,       // SIDT2: thrust down the tube
-    WarpSpace,      // SIDT3: zoom through starfield
-    EnemyFire,      // SIDES: enemy shot
-    SpikeHit,       // SIDEL: enemy spike segment destroyed
-    CountdownBeep,  // SIDS3: 3-second warning beep
-    PulsarOn,       // SIDPU: pulsar electric hum on
-    PulsarOff,      // SIDPO: pulsar electric hum off
-    Superzapper,    // High-energy rainbow zap sweep
+    ClawMove = 0,       // SIDLO: cursor crossed a lane
+    PlayerFire = 1,     // SIDLA: player shot launch
+    EnemyExplode = 2,   // SIDEX: enemy explosion
+    PlayerDie = 3,      // SIDDI: player claw destroyed
+    BonusLife = 4,      // SIDWP: special score / extra life chime
+    WarpTube = 5,       // SIDT2: thrust down the tube
+    WarpSpace = 6,      // SIDT3: zoom through starfield
+    EnemyFire = 7,      // SIDES: enemy shot
+    SpikeHit = 8,       // SIDEL: enemy spike segment destroyed
+    CountdownBeep = 9,  // SIDS3: 3-second warning beep
+    PulsarOn = 10,      // SIDPU: pulsar electric hum on
+    PulsarOff = 11,     // SIDPO: pulsar electric hum off
+    Superzapper = 12,   // High-energy rainbow zap sweep
+}
+
+impl SoundEffect {
+    const ALL: [SoundEffect; 13] = [
+        SoundEffect::ClawMove,
+        SoundEffect::PlayerFire,
+        SoundEffect::EnemyExplode,
+        SoundEffect::PlayerDie,
+        SoundEffect::BonusLife,
+        SoundEffect::WarpTube,
+        SoundEffect::WarpSpace,
+        SoundEffect::EnemyFire,
+        SoundEffect::SpikeHit,
+        SoundEffect::CountdownBeep,
+        SoundEffect::PulsarOn,
+        SoundEffect::PulsarOff,
+        SoundEffect::Superzapper,
+    ];
 }
 
 /// One 4-byte sequence step from `ALSOUN.MAC`: `(start_val, frames_per_step, delta, count)`.
@@ -389,8 +408,28 @@ impl DualPokeyState {
     }
 }
 
+/// Lock-free atomic mailbox between the 60 Hz game thread and the real-time `cpal` audio thread.
+/// Neither thread ever blocks on a mutex!
+struct AudioMailbox {
+    pending_sfx: AtomicU32,
+    stop_requested: AtomicBool,
+    muted: AtomicBool,
+    volume_pct: AtomicU8,
+}
+
+impl AudioMailbox {
+    fn new(muted: bool) -> Self {
+        Self {
+            pending_sfx: AtomicU32::new(0),
+            stop_requested: AtomicBool::new(false),
+            muted: AtomicBool::new(muted),
+            volume_pct: AtomicU8::new(80),
+        }
+    }
+}
+
 pub struct AudioEngine {
-    state: Arc<Mutex<DualPokeyState>>,
+    mailbox: Arc<AudioMailbox>,
     stream: RefCell<Option<cpal::Stream>>,
     stream_failed: Arc<AtomicBool>,
     muted: RefCell<bool>,
@@ -398,11 +437,11 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new() -> Self {
-        let state = Arc::new(Mutex::new(DualPokeyState::new()));
+        let mailbox = Arc::new(AudioMailbox::new(false));
         let stream_failed = Arc::new(AtomicBool::new(false));
-        let stream = Self::open_stream(&state, &stream_failed);
+        let stream = Self::open_stream(&mailbox, &stream_failed);
         Self {
-            state,
+            mailbox,
             stream: RefCell::new(stream),
             stream_failed,
             muted: RefCell::new(false),
@@ -410,12 +449,9 @@ impl AudioEngine {
     }
 
     pub fn new_silent() -> Self {
-        let state = Arc::new(Mutex::new(DualPokeyState::new()));
-        if let Ok(mut st) = state.lock() {
-            st.muted = true;
-        }
+        let mailbox = Arc::new(AudioMailbox::new(true));
         Self {
-            state,
+            mailbox,
             stream: RefCell::new(None),
             stream_failed: Arc::new(AtomicBool::new(false)),
             muted: RefCell::new(true),
@@ -427,46 +463,37 @@ impl AudioEngine {
             return;
         }
         if self.stream_failed.swap(false, Ordering::Relaxed) {
-            *self.stream.borrow_mut() = Self::open_stream(&self.state, &self.stream_failed);
+            *self.stream.borrow_mut() = Self::open_stream(&self.mailbox, &self.stream_failed);
         }
-        if let Ok(mut st) = self.state.lock() {
-            st.play(sfx);
-        }
+        // Wait-free atomic bitmask set: zero mutex contention, zero main-thread stalls!
+        self.mailbox
+            .pending_sfx
+            .fetch_or(1u32 << (sfx as u8), Ordering::Release);
     }
 
     pub fn stop_all(&self) {
-        if let Ok(mut st) = self.state.lock() {
-            st.stop_all();
-        }
+        self.mailbox.pending_sfx.store(0, Ordering::Release);
+        self.mailbox.stop_requested.store(true, Ordering::Release);
     }
 
     pub fn set_volume(&self, volume_0_to_100: u8) {
-        let v = (volume_0_to_100.min(100) as f32) / 100.0;
-        if let Ok(mut st) = self.state.lock() {
-            st.volume = v;
-        }
+        self.mailbox
+            .volume_pct
+            .store(volume_0_to_100.min(100), Ordering::Relaxed);
     }
 
     pub fn set_muted(&self, muted: bool) {
         *self.muted.borrow_mut() = muted;
-        if let Ok(mut st) = self.state.lock() {
-            st.muted = muted;
-            if muted {
-                st.stop_all();
-            }
+        self.mailbox.muted.store(muted, Ordering::Release);
+        if muted {
+            self.stop_all();
         }
     }
 
     pub fn toggle_mute(&self) -> bool {
-        let mut m = self.muted.borrow_mut();
-        *m = !*m;
-        if let Ok(mut st) = self.state.lock() {
-            st.muted = *m;
-            if *m {
-                st.stop_all();
-            }
-        }
-        *m
+        let next = !*self.muted.borrow();
+        self.set_muted(next);
+        next
     }
 
     #[allow(dead_code)]
@@ -474,8 +501,24 @@ impl AudioEngine {
         *self.muted.borrow()
     }
 
+    fn drain_mailbox(mailbox: &AudioMailbox, state: &mut DualPokeyState) {
+        state.muted = mailbox.muted.load(Ordering::Acquire);
+        state.volume = (mailbox.volume_pct.load(Ordering::Relaxed) as f32) / 100.0;
+        if mailbox.stop_requested.swap(false, Ordering::AcqRel) {
+            state.stop_all();
+        }
+        let bits = mailbox.pending_sfx.swap(0, Ordering::AcqRel);
+        if bits != 0 {
+            for sfx in SoundEffect::ALL {
+                if (bits & (1u32 << (sfx as u8))) != 0 {
+                    state.play(sfx);
+                }
+            }
+        }
+    }
+
     fn open_stream(
-        state: &Arc<Mutex<DualPokeyState>>,
+        mailbox: &Arc<AudioMailbox>,
         stream_failed: &Arc<AtomicBool>,
     ) -> Option<cpal::Stream> {
         let host = cpal::default_host();
@@ -483,7 +526,7 @@ impl AudioEngine {
         let config = device.default_output_config().ok()?;
         let sample_rate = config.sample_rate().0 as f64;
         let channels = config.channels() as usize;
-        let state_cb = Arc::clone(state);
+        let mailbox_cb = Arc::clone(mailbox);
         let failed_cb = Arc::clone(stream_failed);
 
         let err_fn = move |err| {
@@ -491,16 +534,15 @@ impl AudioEngine {
             failed_cb.store(true, Ordering::Relaxed);
         };
 
+        let mut synth = DualPokeyState::new();
+
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device
                 .build_output_stream(
                     &config.into(),
                     move |data: &mut [f32], _| {
-                        if let Ok(mut st) = state_cb.lock() {
-                            st.render_into(data, channels, sample_rate);
-                        } else {
-                            data.fill(0.0);
-                        }
+                        Self::drain_mailbox(&mailbox_cb, &mut synth);
+                        synth.render_into(data, channels, sample_rate);
                     },
                     err_fn,
                     None,
@@ -515,11 +557,8 @@ impl AudioEngine {
                             if scratch.len() < data.len() {
                                 scratch.resize(data.len(), 0.0);
                             }
-                            if let Ok(mut st) = state_cb.lock() {
-                                st.render_into(&mut scratch[..data.len()], channels, sample_rate);
-                            } else {
-                                scratch[..data.len()].fill(0.0);
-                            }
+                            Self::drain_mailbox(&mailbox_cb, &mut synth);
+                            synth.render_into(&mut scratch[..data.len()], channels, sample_rate);
                             for (o, &s) in data.iter_mut().zip(scratch.iter()) {
                                 *o = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                             }
@@ -538,11 +577,8 @@ impl AudioEngine {
                             if scratch.len() < data.len() {
                                 scratch.resize(data.len(), 0.0);
                             }
-                            if let Ok(mut st) = state_cb.lock() {
-                                st.render_into(&mut scratch[..data.len()], channels, sample_rate);
-                            } else {
-                                scratch[..data.len()].fill(0.0);
-                            }
+                            Self::drain_mailbox(&mailbox_cb, &mut synth);
+                            synth.render_into(&mut scratch[..data.len()], channels, sample_rate);
                             for (o, &s) in data.iter_mut().zip(scratch.iter()) {
                                 *o = ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
                             }
