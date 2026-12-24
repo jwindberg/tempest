@@ -2,12 +2,18 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: write
+
+env:
+  RUSTFLAGS: "-D warnings"
 
 jobs:
   build-linux:
@@ -25,10 +31,15 @@ jobs:
         run: cargo test --locked
       - name: Build release binary
         run: cargo build --release --locked
+      - name: Smoke-test release binary
+        run: |
+          ./target/release/tempest --screenshot-spinner /tmp/tempest-smoke.ppm
+          test -s /tmp/tempest-smoke.ppm
+          rm -f /tmp/tempest-smoke.ppm
       - name: Package Linux archive
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${GITHUB_REF_NAME//\//-}"
           STAGE="tempest-${TAG}-linux-x86_64"
           mkdir -p "${STAGE}/packaging/linux" "${STAGE}/tools"
           cp target/release/tempest "${STAGE}/"
@@ -52,10 +63,17 @@ jobs:
         run: cargo test --locked
       - name: Build release binary
         run: cargo build --release --locked
+      - name: Smoke-test release binary
+        shell: pwsh
+        run: |
+          $smoke = Join-Path $env:TEMP "tempest-smoke.ppm"
+          .\target\release\tempest.exe --screenshot-spinner $smoke
+          if (-not (Test-Path $smoke) -or (Get-Item $smoke).Length -eq 0) { exit 1 }
+          Remove-Item $smoke -Force
       - name: Package Windows archive
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:GITHUB_REF_NAME -replace '/', '-'
           $stage = "tempest-$tag-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "$stage\packaging" | Out-Null
           Copy-Item target\release\tempest.exe "$stage\"
@@ -69,6 +87,8 @@ jobs:
   build-macos:
     name: Build macOS (Universal App)
     runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -80,7 +100,7 @@ jobs:
       - name: Build Universal Tempest.app
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${GITHUB_REF_NAME//\//-}"
           VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
@@ -105,6 +125,14 @@ jobs:
           rm -rf "${ICONSET}"
 
           codesign --force --deep --sign - "${APP_DIR}"
+          codesign --verify --deep --strict "${APP_DIR}"
+          lipo -info "${APP_DIR}/Contents/MacOS/tempest"
+
+          # Smoke-test the signed Universal binary (exercises IOKit GamepadPoller + renderer)
+          "${APP_DIR}/Contents/MacOS/tempest" --screenshot-spinner /tmp/tempest-smoke.ppm
+          test -s /tmp/tempest-smoke.ppm
+          rm -f /tmp/tempest-smoke.ppm
+
           ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "tempest-${TAG}-macos-universal.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -125,7 +153,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${GITHUB_REF_NAME//\//-}"
           gh release create "${TAG}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Tempest ${TAG}" \
