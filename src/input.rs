@@ -11,12 +11,15 @@ use winit::event::{ElementState, MouseButton};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::game::FrameInput;
-use crate::gamepad::GamepadButtonEvent;
+use crate::gamepad::{GamepadAxes, GamepadButtonEvent, PadLayout};
 use crate::settings::{BindableInput, SpinnerAxis, UserSettings};
 
 pub struct InputState {
     left: bool,
     right: bool,
+    pad_left: bool,
+    pad_right: bool,
+    pad_layout: PadLayout,
     fire_key: bool,
     fire_mouse: bool,
     fire_custom: bool,
@@ -55,6 +58,9 @@ impl InputState {
         Self {
             left: false,
             right: false,
+            pad_left: false,
+            pad_right: false,
+            pad_layout: PadLayout::ArcadeSpinner,
             fire_key: false,
             fire_mouse: false,
             fire_custom: false,
@@ -280,7 +286,26 @@ impl InputState {
         }
     }
 
-    /// Process USB joystick / FightBox R5 Sanwa button events (`b0, b1, b2, b3, b8, b9`).
+    /// Process USB gamepad D-pad / analog stick axes and update detected controller layout.
+    pub fn handle_gamepad_axes(&mut self, axes: GamepadAxes) {
+        self.pad_layout = axes.layout;
+        self.pad_left = axes.left;
+        self.pad_right = axes.right;
+        if axes.menu_left {
+            self.left_pressed = true;
+        }
+        if axes.menu_right {
+            self.right_pressed = true;
+        }
+        if axes.menu_up {
+            self.up_pressed = true;
+        }
+        if axes.menu_down {
+            self.down_pressed = true;
+        }
+    }
+
+    /// Process USB joystick / gamepad / FightBox R5 Sanwa button events.
     pub fn handle_gamepad_events(
         &mut self,
         events: &[GamepadButtonEvent],
@@ -289,7 +314,7 @@ impl InputState {
         in_menu: bool,
     ) {
         for &ev in events {
-            if ev.pressed {
+            if ev.pressed && self.pad_layout == PadLayout::ArcadeSpinner {
                 self.pad_used_this_frame = true;
             }
             if self.capture_mode {
@@ -338,70 +363,170 @@ impl InputState {
                 continue;
             }
 
-            // Default FightBox R5 Sanwa button layout (`b0, b1, b2, b3, b8, b9`):
-            // - b0 / b2: Fire (also Confirm / Start 1P)
-            // - b1 / b3: Superzapper (also Back / Cancel in menus)
-            // - b8:      Start 1P (or Pause during gameplay)
-            // - b9:      Options menu (or Back from menus)
-            match ev.button {
-                0 | 2 => {
-                    if ev.pressed {
-                        self.fire_pressed = true;
-                    }
-                }
-                1 | 3 => {
-                    if ev.pressed {
-                        if in_menu {
-                            self.back_pressed = true;
-                        } else {
-                            self.superzapper_pressed = true;
+            match self.pad_layout {
+                PadLayout::ArcadeSpinner => {
+                    // Default FightBox R5 Sanwa button layout (`b0, b1, b2, b3, b8, b9`):
+                    // - b0 / b2: Fire (also Confirm / Start 1P)
+                    // - b1 / b3: Superzapper (also Back / Cancel in menus)
+                    // - b8:      Start 1P (or Pause during gameplay)
+                    // - b9:      Options menu (or Back from menus)
+                    match ev.button {
+                        0 | 2 => {
+                            if ev.pressed {
+                                self.fire_pressed = true;
+                            }
                         }
-                    }
-                }
-                8 => {
-                    if ev.pressed {
-                        self.start_1p_pressed = true;
-                        if !in_menu {
-                            self.pause_pressed = true;
+                        1 | 3 => {
+                            if ev.pressed {
+                                if in_menu {
+                                    self.back_pressed = true;
+                                } else {
+                                    self.superzapper_pressed = true;
+                                }
+                            }
                         }
-                    }
-                }
-                9 => {
-                    if ev.pressed {
-                        if in_menu {
-                            self.back_pressed = true;
-                        } else {
-                            self.options_pressed = true;
+                        8 => {
+                            if ev.pressed {
+                                self.start_1p_pressed = true;
+                                if !in_menu {
+                                    self.pause_pressed = true;
+                                }
+                            }
                         }
+                        9 => {
+                            if ev.pressed {
+                                if in_menu {
+                                    self.back_pressed = true;
+                                } else {
+                                    self.options_pressed = true;
+                                }
+                            }
+                        }
+                        4 => {
+                            if ev.pressed {
+                                self.start_1p_pressed = true;
+                            }
+                        }
+                        5 => {
+                            if ev.pressed {
+                                self.start_2p_pressed = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                4 => {
-                    if ev.pressed {
-                        self.start_1p_pressed = true;
+                PadLayout::Retro10Btn => {
+                    // Retro-Bit Sega / SNES / SWITCH CO.,LTD. 10-button USB pad (0079:0011):
+                    // - b2 (B) / b3 (Y) / b4 (L): Fire (also Confirm / Start 1P)
+                    // - b1 (A) / b0 (X) / b5 (R): Superzapper (b1 = Back in menus)
+                    // - b9 (Start):               Start 1P (or Pause during gameplay)
+                    // - b8 (Select / Mode):       Options menu (or Back from menus)
+                    match ev.button {
+                        2 | 3 | 4 => {
+                            if ev.pressed {
+                                self.fire_pressed = true;
+                            }
+                        }
+                        1 => {
+                            if ev.pressed {
+                                if in_menu {
+                                    self.back_pressed = true;
+                                } else {
+                                    self.superzapper_pressed = true;
+                                }
+                            }
+                        }
+                        0 | 5 => {
+                            if ev.pressed && !in_menu {
+                                self.superzapper_pressed = true;
+                            }
+                        }
+                        9 => {
+                            if ev.pressed {
+                                self.start_1p_pressed = true;
+                                if !in_menu {
+                                    self.pause_pressed = true;
+                                }
+                            }
+                        }
+                        8 => {
+                            if ev.pressed {
+                                if in_menu {
+                                    self.back_pressed = true;
+                                } else {
+                                    self.options_pressed = true;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                5 => {
-                    if ev.pressed {
-                        self.start_2p_pressed = true;
+                PadLayout::Modern => {
+                    // Standard Xbox / PlayStation / Switch Pro USB gamepad:
+                    // - b0 (A/Cross) / b2 (X/Square) / b4 (LB): Fire (also Confirm / Start 1P)
+                    // - b1 (B/Circle) / b3 (Y/Triangle) / b5 (RB): Superzapper (b1 = Back in menus)
+                    // - b7 / b9 (Start/Menu):                   Start 1P (or Pause during gameplay)
+                    // - b6 / b8 (Back/Select):                  Options menu (or Back from menus)
+                    match ev.button {
+                        0 | 2 | 4 => {
+                            if ev.pressed {
+                                self.fire_pressed = true;
+                            }
+                        }
+                        1 => {
+                            if ev.pressed {
+                                if in_menu {
+                                    self.back_pressed = true;
+                                } else {
+                                    self.superzapper_pressed = true;
+                                }
+                            }
+                        }
+                        3 | 5 => {
+                            if ev.pressed && !in_menu {
+                                self.superzapper_pressed = true;
+                            }
+                        }
+                        7 | 9 => {
+                            if ev.pressed {
+                                self.start_1p_pressed = true;
+                                if !in_menu {
+                                    self.pause_pressed = true;
+                                }
+                            }
+                        }
+                        6 | 8 => {
+                            if ev.pressed {
+                                if in_menu {
+                                    self.back_pressed = true;
+                                } else {
+                                    self.options_pressed = true;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
             }
         }
 
-        // Continuous held-fire state for default FightBox R5 Fire buttons (b0, b2)
-        // unless those buttons were explicitly bound to another action
-        let b0_is_default_fire = settings.bind_superzapper != Some(BindableInput::Gamepad(0))
-            && settings.bind_start_1p != Some(BindableInput::Gamepad(0))
-            && settings.bind_start_2p != Some(BindableInput::Gamepad(0))
-            && settings.bind_pause != Some(BindableInput::Gamepad(0));
-        let b2_is_default_fire = settings.bind_superzapper != Some(BindableInput::Gamepad(2))
-            && settings.bind_start_1p != Some(BindableInput::Gamepad(2))
-            && settings.bind_start_2p != Some(BindableInput::Gamepad(2))
-            && settings.bind_pause != Some(BindableInput::Gamepad(2));
-        let default_fire_held =
-            (b0_is_default_fire && (held_mask & (1 << 0)) != 0)
-            || (b2_is_default_fire && (held_mask & (1 << 2)) != 0);
+        // Continuous held-fire state for default Fire buttons of the active controller layout
+        // unless those buttons were explicitly bound to another action.
+        let is_default_fire_btn = |b: u8| -> bool {
+            let bind = Some(BindableInput::Gamepad(b));
+            settings.bind_superzapper != bind
+                && settings.bind_start_1p != bind
+                && settings.bind_start_2p != bind
+                && settings.bind_pause != bind
+        };
+        let default_fire_btns: &[u8] = match self.pad_layout {
+            PadLayout::ArcadeSpinner => &[0, 2],
+            PadLayout::Retro10Btn => &[2, 3, 4],
+            PadLayout::Modern => &[0, 2, 4],
+        };
+        let default_fire_held = default_fire_btns
+            .iter()
+            .any(|&b| is_default_fire_btn(b) && (held_mask & (1u32 << b)) != 0);
         let custom_fire_held = match settings.bind_fire {
             Some(BindableInput::Gamepad(b)) if b < 32 => (held_mask & (1u32 << b)) != 0,
             _ => false,
@@ -465,8 +590,8 @@ impl InputState {
         };
 
         FrameInput {
-            left: self.left,
-            right: self.right,
+            left: self.left || self.pad_left,
+            right: self.right || self.pad_right,
             fire: self.fire_key || self.fire_mouse || self.fire_custom || self.fire_pad,
             fire_pressed: std::mem::take(&mut self.fire_pressed),
             superzapper_pressed: std::mem::take(&mut self.superzapper_pressed),

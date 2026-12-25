@@ -445,14 +445,16 @@ impl ApplicationHandler for App {
         let now = Instant::now();
         if now >= self.next_tick {
             let upd_t0 = Instant::now();
-            // Poll USB joystick / FightBox R5 Sanwa buttons (`b0, b1, b2, b3, b8, b9`)
+            // Poll USB joystick / gamepad / FightBox R5 Sanwa buttons & axes
             let pad_events = self.gamepad.poll();
+            let pad_axes = self.gamepad.axes();
             let pad_mask = self.gamepad.held_mask();
             self.game.set_gamepad_status(
                 self.gamepad.is_connected(),
                 self.gamepad.device_name(),
                 pad_mask,
             );
+            self.input.handle_gamepad_axes(pad_axes);
             self.input.handle_gamepad_events(
                 &pad_events,
                 pad_mask,
@@ -1223,5 +1225,67 @@ mod tests {
         assert!(fi.superzapper_pressed, "b1 should trigger superzapper");
         assert!(fi.options_pressed, "b9 should open Options menu");
         assert!(fi.pad_used);
+    }
+
+    #[test]
+    fn usb_gamepad_axes_and_retro10btn_modern_layouts_work() {
+        use crate::gamepad::{GamepadAxes, GamepadButtonEvent, PadLayout};
+
+        let def = UserSettings::default();
+
+        // Retro 2-axis 10-button pad (SWITCH CO.,LTD. USB Gamepad 0079:0011):
+        // D-pad left/right + b2 Fire, b1 Superzapper, b9 Start, b8 Options (does NOT force rotary mode)
+        let mut inp = InputState::new();
+        inp.handle_gamepad_axes(GamepadAxes {
+            left: true,
+            menu_left: true,
+            layout: PadLayout::Retro10Btn,
+            ..Default::default()
+        });
+        inp.handle_gamepad_events(
+            &[
+                GamepadButtonEvent { button: 2, pressed: true },
+                GamepadButtonEvent { button: 1, pressed: true },
+                GamepadButtonEvent { button: 9, pressed: true },
+                GamepadButtonEvent { button: 8, pressed: true },
+            ],
+            (1 << 2) | (1 << 1) | (1 << 9) | (1 << 8),
+            &def,
+            false,
+        );
+        let fi = inp.sample_frame(&def, false);
+        assert!(fi.left && fi.left_pressed, "D-pad left should steer and step menus");
+        assert!(fi.fire && fi.fire_pressed, "Retro b2 (B) should fire");
+        assert!(fi.superzapper_pressed, "Retro b1 (A) should trigger superzapper");
+        assert!(fi.start_1p_pressed, "Retro b9 (Start) should start 1P");
+        assert!(fi.options_pressed, "Retro b8 (Select) should open Options");
+        assert!(!fi.pad_used, "Standard gamepad should not force FightBox rotary mode");
+
+        // Modern dual-stick pad (Xbox/PlayStation/Switch Pro):
+        let mut inp2 = InputState::new();
+        inp2.handle_gamepad_axes(GamepadAxes {
+            right: true,
+            menu_up: true,
+            layout: PadLayout::Modern,
+            ..Default::default()
+        });
+        inp2.handle_gamepad_events(
+            &[
+                GamepadButtonEvent { button: 0, pressed: true },
+                GamepadButtonEvent { button: 1, pressed: true },
+                GamepadButtonEvent { button: 7, pressed: true },
+                GamepadButtonEvent { button: 6, pressed: true },
+            ],
+            (1 << 0) | (1 << 1) | (1 << 7) | (1 << 6),
+            &def,
+            false,
+        );
+        let fi2 = inp2.sample_frame(&def, false);
+        assert!(fi2.right && fi2.up_pressed, "Modern stick/hat should steer and navigate menus");
+        assert!(fi2.fire && fi2.fire_pressed, "Modern b0 (A) should fire");
+        assert!(fi2.superzapper_pressed, "Modern b1 (B) should trigger superzapper");
+        assert!(fi2.start_1p_pressed, "Modern b7 (Start) should start 1P");
+        assert!(fi2.options_pressed, "Modern b6 (Back) should open Options");
+        assert!(!fi2.pad_used, "Modern gamepad should not force FightBox rotary mode");
     }
 }
