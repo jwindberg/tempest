@@ -872,7 +872,7 @@ impl Game {
         }
         let n = self.well.num_lanes as f32;
         let prev_lane = self.claw_lane;
-        self.claw_lane_f += delta_lanes * self.well.cw_sign();
+        self.claw_lane_f += delta_lanes;
         if self.well.def.open {
             self.claw_lane_f = self.claw_lane_f.clamp(0.05, n - 0.05);
         } else {
@@ -1931,7 +1931,10 @@ impl Game {
     }
 
     fn apply_claw_movement(&mut self, input: FrameInput, audio: &AudioEngine) {
-        let mut delta = input.rotary_delta;
+        // Match `tempest2k`: rotary/spinner uses `well.cw_sign()` so clockwise knob turns always
+        // move clockwise around closed webs and left-to-right on open webs, while keyboard/D-pad
+        // Left/Right moves directly left/right along the bottom of the web without flipping.
+        let mut delta = input.rotary_delta * self.well.cw_sign();
         let kb_speed = 0.24; // Smooth ~14 lanes/sec keyboard control
         if input.left {
             delta -= kb_speed;
@@ -1963,12 +1966,11 @@ impl Game {
             self.attract_timer -= 1;
         }
 
-        let dir = self.shortest_lane_dir(self.claw_lane, self.attract_target_lane) as f32
-            * self.well.cw_sign();
+        let dir = self.shortest_lane_dir(self.claw_lane, self.attract_target_lane);
         FrameInput {
-            left: dir < 0.0,
-            right: dir > 0.0,
-            fire: dir == 0.0 || (self.frame % 12 < 3),
+            left: dir < 0,
+            right: dir > 0,
+            fire: dir == 0 || (self.frame % 12 < 3),
             ..Default::default()
         }
     }

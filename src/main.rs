@@ -857,6 +857,24 @@ mod tests {
             g_closed.claw_lane_f
         );
 
+        // Keyboard Right at bottom of Circle (lane 12, 6 o'clock) should move visually RIGHT (+lane)
+        let mut g_kb = Game::new(1, false, UserSettings::default());
+        g_kb.start_immediately_at_wave(1, &audio);
+        let before = g_kb.claw_lane_f;
+        g_kb.update(
+            FrameInput {
+                right: true,
+                ..Default::default()
+            },
+            &audio,
+        );
+        assert!(
+            g_kb.claw_lane_f > before,
+            "keyboard Right at bottom of Circle should move right (+lane), got {} vs {}",
+            g_kb.claw_lane_f,
+            before
+        );
+
         let mut g_open = Game::new(11, true, UserSettings::default());
         g_open.start_immediately_at_wave(11, &audio);
         assert!(g_open.well.def.open);
